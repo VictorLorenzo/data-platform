@@ -1,0 +1,116 @@
+# Single combined coordinator+worker Trino node (see k8s/20-configmap-trino.yaml
+# for the rightsized config). Requires the custom image built from
+# trino/docker/trino/Dockerfile. Build & push via `make build-push` (k8s/Makefile)
+# before applying. Adjust `image:` below if using a registry other than the
+# ghcr.io default.
+#
+# Explicit tradeoff accepted for the 8GB budget: single node means no fault
+# isolation and no cross-node query parallelism. Fine for interactive/
+# low-concurrency querying, not for heavy concurrent aggregations.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: trino
+  namespace: lakehouse
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: trino
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: trino
+    spec:
+      containers:
+        - name: trino
+          image: ghcr.io/victorlorenzo/data-platform-trino:460
+          ports:
+            - containerPort: 8080
+          env:
+            - name: CATALOG_MANAGEMENT
+              valueFrom:
+                secretKeyRef:
+                  name: trino-secrets
+                  key: CATALOG_MANAGEMENT
+            - name: TRINO_SHARED_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: trino-secrets
+                  key: TRINO_SHARED_SECRET
+            - name: R2_ACCOUNT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: trino-secrets
+                  key: R2_ACCOUNT_ID
+            - name: R2_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef:
+                  name: trino-secrets
+                  key: R2_ACCESS_KEY_ID
+            - name: R2_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: trino-secrets
+                  key: R2_SECRET_ACCESS_KEY
+          volumeMounts:
+            - { name: config, mountPath: /etc/trino/node.properties, subPath: node.properties }
+            - { name: config, mountPath: /etc/trino/log.properties, subPath: log.properties }
+            - { name: config, mountPath: /etc/trino/config.properties, subPath: config.properties }
+            - { name: config, mountPath: /etc/trino/jvm.config, subPath: jvm.config }
+            - { name: config, mountPath: /etc/trino/password-authenticator.properties, subPath: password-authenticator.properties }
+            - { name: config, mountPath: /etc/trino/access-control.properties, subPath: access-control.properties }
+            - { name: config, mountPath: /etc/trino/rules.json, subPath: rules.json }
+            - { name: config, mountPath: /etc/trino/catalog/datalake_uc.properties, subPath: catalog-datalake_uc.properties }
+            - { name: config, mountPath: /etc/trino/catalog/jmx.properties, subPath: catalog-jmx.properties }
+            - { name: config, mountPath: /etc/trino/catalog/memory.properties, subPath: catalog-memory.properties }
+            - { name: secrets, mountPath: /etc/trino/password.db, subPath: password.db }
+            # node.data-dir is scratch/spill space, not durable state — emptyDir,
+            # not a PVC, so it doesn't need to survive pod restarts.
+            - { name: data-dir, mountPath: /data/trino }
+          resources:
+            requests:
+              cpu: 500m
+              memory: 3Gi
+            limits:
+              memory: 4Gi
+          readinessProbe:
+            httpGet:
+              path: /v1/info
+              port: 8080
+            initialDelaySeconds: 20
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /v1/info
+              port: 8080
+            initialDelaySeconds: 40
+            periodSeconds: 20
+      volumes:
+        - name: config
+          configMap:
+            name: trino-config
+        - name: secrets
+          secret:
+            secretName: trino-secrets
+        - name: data-dir
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: trino
+  namespace: lakehouse
+spec:
+  # NodePort so the Tailscale-reachable node IP can serve DBeaver/Metabase/Spark
+  # directly (see plan §"Cross-network access: Tailscale") — no Ingress
+  # controller in Phase 1 (Traefik disabled at k3s install).
+  type: NodePort
+  selector:
+    app: trino
+  ports:
+    - port: 8080
+      targetPort: 8080
+      nodePort: 30080

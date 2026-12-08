@@ -1,0 +1,84 @@
+# UC's Postgres metastore. Moved to the cloud VM alongside unity-catalog-server
+# (not kept local) — see plan §"Architecture decisions" for reasoning. Data is
+# tiny today (~50MB), so a 1Gi PVC is generous headroom.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-uc-data
+  namespace: lakehouse
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres-uc
+  namespace: lakehouse
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres-uc
+  # Single replica on a node-local RWO volume: RollingUpdate would schedule the
+  # new pod before the old one releases the volume and get stuck Pending.
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: postgres-uc
+    spec:
+      containers:
+        - name: postgres-uc
+          image: postgres:13
+          ports:
+            - containerPort: 5432
+          envFrom:
+            - secretRef:
+                name: postgres-uc-secrets
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/postgresql/data
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              memory: 256Mi
+          # Hardcoded, not $(POSTGRES_USER)-style refs: that substitution only
+          # applies to a container's own command/args, not to probe exec
+          # commands. Values are non-secret and stable (must match
+          # postgres-uc-secrets' POSTGRES_USER/POSTGRES_DB).
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "uc_admin", "-d", "unity_catalog_db"]
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["pg_isready", "-U", "uc_admin", "-d", "unity_catalog_db"]
+            initialDelaySeconds: 15
+            periodSeconds: 15
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: postgres-uc-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-uc
+  namespace: lakehouse
+spec:
+  # ClusterIP only — nothing outside the cluster needs direct DB access
+  # (tighter than today's local setup, which publishes 5434:5432 to the host).
+  type: ClusterIP
+  selector:
+    app: postgres-uc
+  ports:
+    - port: 5432
+      targetPort: 5432

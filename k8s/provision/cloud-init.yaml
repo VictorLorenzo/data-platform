@@ -1,0 +1,49 @@
+#cloud-config
+# VM provisioning for Phase 1 (Trino + Unity Catalog on k3s), sized for an
+# 8GB RAM box (Hetzner CX33 recommended — 4 vCPU/8GB/80GB, ~EUR7/mo). Works on any
+# cloud-init-compatible provider (DigitalOcean, etc.) with minor tweaks.
+#
+# Deliberately does NOT run `tailscale up` here — an authkey embedded in
+# cloud-init user-data ends up readable in the provider's own console/API
+# logs. That's a manual post-boot step, see provision/README.md.
+hostname: lakehouse-vm
+
+users:
+  - name: deploy
+    groups: sudo
+    shell: /bin/bash
+    sudo: ["ALL=(ALL) NOPASSWD:ALL"]
+    ssh_authorized_keys:
+      - <REPLACE_WITH_YOUR_SSH_PUBLIC_KEY>
+
+package_update: true
+package_upgrade: true
+
+packages:
+  - curl
+  - ufw
+  - unattended-upgrades
+
+runcmd:
+  # Public ports: SSH only. Trino/UC are reached over Tailscale, not exposed
+  # publicly (see k8s/README.md and the plan's networking section for why).
+  - ufw allow 22/tcp
+  - ufw --force enable
+
+  - curl -fsSL https://tailscale.com/install.sh | sh
+
+  # k3s: Traefik + ServiceLB disabled (Tailscale + NodePort covers Phase 1's
+  # networking, no Ingress controller needed). system-reserved formally
+  # carves out OS/sshd/tailscaled headroom from what the scheduler treats as
+  # allocatable, so pod requests can't starve them on an 8GB box — losing SSH
+  # on a solo-admin single VM is the worst failure mode.
+  - >
+    curl -sfL https://get.k3s.io | sh -s - server
+    --disable=traefik --disable=servicelb
+    --write-kubeconfig-mode=644
+    --kubelet-arg=system-reserved=cpu=250m,memory=1200Mi
+    --kubelet-arg=eviction-hard=memory.available<300Mi
+
+  - dpkg-reconfigure -f noninteractive unattended-upgrades
+
+final_message: "lakehouse-vm ready after $UPTIME seconds. Next: ssh in, run 'tailscale up --ssh --hostname=lakehouse-vm', then fetch /etc/rancher/k3s/k3s.yaml for local kubectl access."

@@ -1,0 +1,124 @@
+# Unity Catalog server. Requires the custom image built from
+# unity-catalog/docker/Dockerfile (bakes in the two R2 compatibility patches —
+# FileIOFactory.java + AwsCredentialGenerator.java — a stock unitycatalog image
+# will NOT work against R2). Build & push via `make build-push` (k8s/Makefile)
+# before applying this. Adjust the `image:` field below if you use a registry
+# other than the ghcr.io default.
+#
+# unity-catalog-ui is deliberately excluded from Phase 1 (measured ~1.45Gi RSS
+# on the dev host — disproportionate for the 8GB budget; CloudBeaver/DBeaver
+# already covers the team's real query workflow). Revisit later.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: unity-catalog-data
+  namespace: lakehouse
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: local-path
+  resources:
+    requests:
+      storage: 512Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: unity-catalog
+  namespace: lakehouse
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: unity-catalog
+  strategy:
+    type: Recreate
+  template:
+    metadata:
+      labels:
+        app: unity-catalog
+    spec:
+      # Found via local k3d testing: on a cold start both pods schedule at
+      # once and unity-catalog's Hibernate/JDBC connection has no retry of
+      # its own, so it crashes 1-2 times before postgres-uc finishes
+      # initializing and K8s' restart backoff happens to line up. Waiting
+      # here instead makes cold starts (and Recreate-strategy redeploys)
+      # clean instead of "eventually consistent via CrashLoopBackOff".
+      initContainers:
+        - name: wait-for-postgres
+          image: postgres:13
+          command:
+            - sh
+            - -c
+            - until pg_isready -h postgres-uc -p 5432; do echo waiting for postgres-uc; sleep 2; done
+      containers:
+        - name: unity-catalog-server
+          image: ghcr.io/victorlorenzo/data-platform-unity-catalog:v0.5.0-r2patch
+          ports:
+            - containerPort: 8080
+          env:
+            - name: R2_ACCOUNT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: unity-catalog-secrets
+                  key: R2_ACCOUNT_ID
+            - name: S3_ENDPOINT
+              value: "https://$(R2_ACCOUNT_ID).r2.cloudflarestorage.com"
+            # No JVM memory flags exist anywhere in the local setup today — the
+            # JVM auto-sizes heap off visible host RAM, which would be unsafe on
+            # an 8Gi node. JAVA_TOOL_OPTIONS is picked up by any `java` launch
+            # regardless of the base image's own entrypoint internals.
+            - name: JAVA_TOOL_OPTIONS
+              value: "-Xmx512m -Xms256m"
+          volumeMounts:
+            - name: config
+              mountPath: /home/unitycatalog/etc/conf/server.properties
+              subPath: server.properties
+            - name: config
+              mountPath: /home/unitycatalog/etc/conf/hibernate.properties
+              subPath: hibernate.properties
+            - name: data
+              mountPath: /home/unitycatalog/etc/data
+          resources:
+            requests:
+              cpu: 100m
+              memory: 512Mi
+            limits:
+              memory: 768Mi
+          readinessProbe:
+            httpGet:
+              path: /api/2.1/unity-catalog/catalogs
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/2.1/unity-catalog/catalogs
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 20
+      volumes:
+        - name: config
+          secret:
+            secretName: unity-catalog-secrets
+            items:
+              - key: server.properties
+                path: server.properties
+              - key: hibernate.properties
+                path: hibernate.properties
+        - name: data
+          persistentVolumeClaim:
+            claimName: unity-catalog-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: unity-catalog
+  namespace: lakehouse
+spec:
+  type: NodePort
+  selector:
+    app: unity-catalog
+  ports:
+    - port: 8080
+      targetPort: 8080
+      nodePort: 30087

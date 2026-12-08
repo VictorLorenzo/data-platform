@@ -1,0 +1,79 @@
+# Ports unity-catalog/scripts/init-uc.sh's idempotent catalog-creation POST loop
+# (creates the `datalake_uc` catalog on first boot; tolerates ALREADY_EXISTS on
+# reruns) as a one-shot Job, run after unity-catalog is Ready. Re-apply + rerun
+# any time you need to confirm/recreate the base catalog:
+#   kubectl delete job/uc-init -n lakehouse --ignore-not-found
+#   kubectl apply -f k8s/33-uc-init-job.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: uc-init-script
+  namespace: lakehouse
+data:
+  init-uc.sh: |
+    #!/bin/sh
+    set -e
+
+    UC_API="http://unity-catalog:8080/api/2.1/unity-catalog"
+    CATALOG_NAME="datalake_uc"
+
+    echo "=== Waiting for Unity Catalog server ==="
+    until curl -s "$UC_API/catalogs" | grep -q '\(catalogs\|error_code\)' 2>/dev/null; do
+      echo "Waiting for Unity Catalog server..."
+      sleep 5
+    done
+
+    echo "Unity Catalog HTTP is up. Waiting for internal DB connection..."
+    sleep 5
+
+    echo "=== Unity Catalog Initialization ==="
+    echo "Creating catalog: $CATALOG_NAME"
+    RETRIES=10
+    i=0
+    while [ $i -lt $RETRIES ]; do
+      RESPONSE=$(curl -s -X POST "$UC_API/catalogs" \
+        -H "Content-Type: application/json" \
+        -d "{\"name\": \"$CATALOG_NAME\", \"comment\": \"Main datalake catalog. Schemas are created per-project by the data framework.\"}")
+      echo "$RESPONSE"
+      if echo "$RESPONSE" | grep -q '"name"'; then
+        echo "Catalog $CATALOG_NAME created successfully."
+        break
+      elif echo "$RESPONSE" | grep -q 'ALREADY_EXISTS'; then
+        echo "Catalog $CATALOG_NAME already exists. Skipping."
+        break
+      else
+        echo "Catalog creation failed (attempt $((i+1))/$RETRIES). Retrying in 5s..."
+        sleep 5
+        i=$((i+1))
+      fi
+    done
+
+    if [ $i -eq $RETRIES ]; then
+      echo "ERROR: Failed to create catalog $CATALOG_NAME after $RETRIES attempts."
+      exit 1
+    fi
+
+    echo "=== Unity Catalog Initialization Complete ==="
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: uc-init
+  namespace: lakehouse
+spec:
+  backoffLimit: 3
+  template:
+    spec:
+      restartPolicy: Never
+      containers:
+        - name: uc-init
+          image: curlimages/curl:latest
+          command: ["sh", "/scripts/init-uc.sh"]
+          volumeMounts:
+            - name: script
+              mountPath: /scripts
+      volumes:
+        - name: script
+          configMap:
+            name: uc-init-script
+            defaultMode: 0755

@@ -1,0 +1,75 @@
+# Nightly pg_dump of postgres-uc pushed to R2 (datalake-uc bucket), guarding
+# against the single-VM-disk single point of failure for UC's catalog metadata
+# (see plan §"Architecture decisions" — postgres-uc has no other replica).
+#
+# Two-container pod: an initContainer dumps to a shared emptyDir, then the main
+# container uploads it via aws-cli, matching r2/create-buckets.sh's existing
+# pattern for talking to R2 (AWS_EC2_METADATA_DISABLED=true, path-style
+# endpoint override). Avoids installing aws-cli into a postgres image or pg_dump
+# into an aws-cli image at runtime.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: postgres-uc-backup
+  namespace: lakehouse
+spec:
+  schedule: "0 3 * * *" # 03:00 daily
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        spec:
+          restartPolicy: Never
+          initContainers:
+            - name: dump
+              image: postgres:13
+              env:
+                - name: PGHOST
+                  value: postgres-uc
+                - name: PGPORT
+                  value: "5432"
+                - name: PGUSER
+                  valueFrom:
+                    secretKeyRef: { name: postgres-uc-secrets, key: POSTGRES_USER }
+                - name: PGPASSWORD
+                  valueFrom:
+                    secretKeyRef: { name: postgres-uc-secrets, key: POSTGRES_PASSWORD }
+                - name: PGDATABASE
+                  valueFrom:
+                    secretKeyRef: { name: postgres-uc-secrets, key: POSTGRES_DB }
+              command: ["sh", "-c", "pg_dump -f /backup/dump.sql"]
+              volumeMounts:
+                - name: backup
+                  mountPath: /backup
+          containers:
+            - name: upload
+              image: amazon/aws-cli
+              env:
+                - name: AWS_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef: { name: trino-secrets, key: R2_ACCESS_KEY_ID }
+                - name: AWS_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef: { name: trino-secrets, key: R2_SECRET_ACCESS_KEY }
+                - name: R2_ACCOUNT_ID
+                  valueFrom:
+                    secretKeyRef: { name: trino-secrets, key: R2_ACCOUNT_ID }
+                - name: AWS_EC2_METADATA_DISABLED
+                  value: "true"
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -eu
+                  KEY="pg-backups/unity_catalog_db_$(date -u +%Y%m%dT%H%M%SZ).sql"
+                  aws s3api put-object \
+                    --bucket datalake-uc \
+                    --key "$KEY" \
+                    --body /backup/dump.sql \
+                    --endpoint-url "https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
+                  echo "Uploaded s3://datalake-uc/$KEY"
+              volumeMounts:
+                - name: backup
+                  mountPath: /backup
+          volumes:
+            - name: backup
+              emptyDir: {}

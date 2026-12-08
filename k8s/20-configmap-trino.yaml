@@ -1,0 +1,111 @@
+# Rightsized single-node Trino config for the 8GB cloud VM.
+#
+# This is a NEW config, not a copy of trino/config/{coordinator,worker} — those
+# stay untouched as the local Docker Compose fallback (1 coordinator + 3 workers,
+# -Xmx16G each). This collapses to one combined coordinator+worker node
+# (coordinator=true, node-scheduler.include-coordinator=true) sized for a 4Gi
+# container memory limit. See k8s/32-trino.yaml for the Deployment/resources and
+# /home/Toloriz/.claude/plans/twinkly-waddling-acorn.md for the full reasoning.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: trino-config
+  namespace: lakehouse
+data:
+  node.properties: |
+    node.environment=kubernetes
+    node.data-dir=/data/trino
+
+  # io.trino=INFO (was DEBUG in the local config) — DEBUG is unnecessary log/CPU
+  # overhead on a resource-constrained single node.
+  log.properties: |
+    io.trino=INFO
+
+  config.properties: |
+    coordinator=true
+    node-scheduler.include-coordinator=true
+    http-server.http.port=8080
+    http-server.process-forwarded=true
+    discovery.uri=http://trino:8080
+    catalog.management=${ENV:CATALOG_MANAGEMENT}
+    http-server.authentication.type=PASSWORD
+    http-server.authentication.allow-insecure-over-http=true
+    internal-communication.shared-secret=${ENV:TRINO_SHARED_SECRET}
+    # Explicit query memory caps so an overloaded query fails cleanly at the
+    # Trino level instead of triggering a kernel cgroup OOM-kill of the pod.
+    query.max-memory-per-node=1.5GB
+    query.max-memory=1.5GB
+    memory.heap-headroom-per-node=512MB
+
+  # -Xmx16G (with contradictory MaxRAMPercentage=80 dead-code alongside it) in the
+  # local config was sized for the 31GB dev host. Resized to fit a 4Gi container
+  # limit: 2560m heap leaves ~1.5Gi for Trino's heavy off-heap usage (direct
+  # buffers, exchange/compression buffers, code cache, thread stacks) so the JVM
+  # doesn't get cgroup-OOM-killed even when the heap itself is healthy.
+  jvm.config: |
+    -server
+    -Xmx2560m
+    -agentpath:/usr/lib/trino/bin/libjvmkill.so
+    -XX:G1HeapRegionSize=16M
+    -XX:+ExplicitGCInvokesConcurrent
+    -XX:+HeapDumpOnOutOfMemoryError
+    -XX:+ExitOnOutOfMemoryError
+    -XX:-OmitStackTraceInFastThrow
+    -XX:ReservedCodeCacheSize=256M
+    -XX:PerMethodRecompilationCutoff=10000
+    -XX:PerBytecodeRecompilationCutoff=10000
+    -Djdk.attach.allowAttachSelf=true
+    -Djdk.nio.maxCachedBufferSize=2000000
+    -XX:+EnableDynamicAgentLoading
+    -Djava.security.manager=allow
+
+  password-authenticator.properties: |
+    password-authenticator.name=file
+    file.password-file=/etc/trino/password.db
+    file.refresh-period=30s
+
+  access-control.properties: |
+    access-control.name=file
+    security.config-file=/etc/trino/rules.json
+    security.refresh-period=10s
+
+  # Dropped the dead "procedures" rule referencing a nonexistent "deltalake"
+  # catalog that was leftover in the local config's rules.json.
+  rules.json: |
+    {
+        "catalogs": [
+            {"user": "admin", "catalog": ".*", "allow": "all"}
+        ],
+        "schemas": [
+            {"user": "admin", "catalog": ".*", "schema": ".*", "owner": true}
+        ],
+        "tables":[
+            {"user": "admin", "catalog": ".*", "schema":".*", "table": ".*",
+             "privileges": ["SELECT", "INSERT", "DELETE", "UPDATE", "OWNERSHIP"]}
+        ]
+    }
+
+  # Iceberg REST connector against Unity Catalog. Same as today's coordinator
+  # copy (kept vended-credentials-enabled=false); this also fixes the local
+  # config's coordinator/worker drift where the worker copy was missing that
+  # line, since there's now only one file.
+  catalog-datalake_uc.properties: |
+    connector.name=iceberg
+    iceberg.catalog.type=rest
+    iceberg.rest-catalog.uri=http://unity-catalog:8080/api/2.1/unity-catalog/iceberg
+    iceberg.rest-catalog.warehouse=datalake_uc
+    iceberg.rest-catalog.security=OAUTH2
+    iceberg.rest-catalog.oauth2.token=not_used
+    iceberg.rest-catalog.vended-credentials-enabled=false
+    fs.native-s3.enabled=true
+    s3.endpoint=https://${ENV:R2_ACCOUNT_ID}.r2.cloudflarestorage.com
+    s3.path-style-access=true
+    s3.aws-access-key=${ENV:R2_ACCESS_KEY_ID}
+    s3.aws-secret-key=${ENV:R2_SECRET_ACCESS_KEY}
+    s3.region=auto
+
+  catalog-jmx.properties: |
+    connector.name=jmx
+
+  catalog-memory.properties: |
+    connector.name=memory
